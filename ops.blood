@@ -1,0 +1,238 @@
+namespace blood_infer
+
+// Core Transformer math kernels in pure Blood:
+// RMSNorm, Softmax (numerically stable), SiLU, SwiGLU, RoPE, and single-head causal self-attention.
+
+pub fn vec_add(a: [f32], b: [f32]) -> Vec<f32> {
+    assert a.len() == b.len()
+    let out: Vec<f32> = Vec.with_capacity(a.len())
+    for i in 0..a.len() {
+        out.push(a[i] + b[i])
+    }
+    out
+}
+
+pub fn rms_norm(x: [f32], weight: [f32], eps: f32) -> Vec<f32> {
+    assert x.len() == weight.len()
+    let n: u64 = x.len()
+    assert n > 0
+    let ss: f32 = 0.0
+    for i in 0..n {
+        ss += x[i] * x[i]
+    }
+    let mean_sq: f32 = ss / n.to_f32()
+    let inv_rms: f32 = 1.0 / std.f32.sqrt(mean_sq + eps)
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push((x[i] * inv_rms) * weight[i])
+    }
+    out
+}
+
+// Numerically stable softmax: subtracts max before exponentiation.
+pub fn softmax(x: [f32]) -> Vec<f32> {
+    let n: u64 = x.len()
+    assert n > 0
+    let max_val: f32 = x[0]
+    for i in 1..n {
+        if (x[i] > max_val) {
+            max_val = x[i]
+        }
+    }
+    let exps: Vec<f32> = Vec.with_capacity(n)
+    let sum: f32 = 0.0
+    for i in 0..n {
+        let e: f32 = std.f32.exp(x[i] - max_val)
+        exps.push(e)
+        sum += e
+    }
+    let inv_sum: f32 = 1.0 / sum
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(exps[i] * inv_sum)
+    }
+    out
+}
+
+pub fn silu(x: f32) -> f32 {
+    x / (1.0 + std.f32.exp(-x))
+}
+
+pub fn swiglu(gate: [f32], up: [f32]) -> Vec<f32> {
+    assert gate.len() == up.len()
+    let out: Vec<f32> = Vec.with_capacity(gate.len())
+    for i in 0..gate.len() {
+        out.push(silu(gate[i]) * up[i])
+    }
+    out
+}
+
+// Rotary positional embedding (RoPE) applied pairwise on (2i, 2i+1).
+pub fn rope(vec: [f32], pos: u64, base: f32) -> Vec<f32> {
+    let d: u64 = vec.len()
+    assert d % 2 == 0
+    let out: Vec<f32> = Vec.with_capacity(d)
+    let pos_f: f32 = pos.to_f32()
+    let d_f: f32 = d.to_f32()
+    let half: u64 = d / 2
+    for i in 0..half {
+        let i2: u64 = i * 2
+        let exponent: f32 = i2.to_f32() / d_f
+        let freq: f32 = 1.0 / std.f32.pow(base, exponent)
+        let angle: f32 = pos_f * freq
+        let (s, c) = std.f32.sin_cos(angle)
+        let x0: f32 = vec[i2]
+        let x1: f32 = vec[i2 + 1]
+        out.push(x0 * c - x1 * s)
+        out.push(x0 * s + x1 * c)
+    }
+    out
+}
+
+// Single-head causal self-attention over row-major [seq_len, head_dim] buffers.
+// Returns output buffer of length seq_len * head_dim.
+pub fn causal_attention(
+    q_seq: [f32]
+    k_seq: [f32]
+    v_seq: [f32]
+    seq_len: u64
+    head_dim: u64
+) -> Vec<f32> {
+    let total: u64 = seq_len * head_dim
+    assert q_seq.len() == total
+    assert k_seq.len() == total
+    assert v_seq.len() == total
+    assert head_dim > 0
+
+    let scale: f32 = 1.0 / std.f32.sqrt(head_dim.to_f32())
+    let out: Vec<f32> = Vec.filled(total, 0.0)
+
+    for t in 0..seq_len {
+        let q_off: u64 = t * head_dim
+        let scores: Vec<f32> = Vec.with_capacity(t + 1)
+        for s in 0..(t + 1) {
+            let k_off: u64 = s * head_dim
+            let dot: f32 = 0.0
+            for d in 0..head_dim {
+                dot += q_seq[q_off + d] * k_seq[k_off + d]
+            }
+            scores.push(dot * scale)
+        }
+        let weights: Vec<f32> = softmax(scores.view_of())
+        for s in 0..(t + 1) {
+            let w: f32 = weights[s]
+            let v_off: u64 = s * head_dim
+            for d in 0..head_dim {
+                out[q_off + d] = out[q_off + d] + w * v_seq[v_off + d]
+            }
+        }
+    }
+    out
+}
+
+// ---------- Unit & numerical sanity tests ----------
+
+test "rms_norm yields unit RMS and is scale invariant" {
+    let x: Vec<f32> = [3.0, -4.0, 0.0, 5.0]
+    let x_scaled: Vec<f32> = [30.0, -40.0, 0.0, 50.0]
+    let ones: Vec<f32> = Vec.filled(4, 1.0)
+    let y: Vec<f32> = rms_norm(x.view_of(), ones.view_of(), 0.00001)
+    let y_scaled: Vec<f32> = rms_norm(x_scaled.view_of(), ones.view_of(), 0.00001)
+
+    let ss: f32 = 0.0
+    for i in 0..4 {
+        ss += y[i] * y[i]
+        assert std.f32.abs(y[i] - y_scaled[i]) < 0.001
+    }
+    let rms: f32 = std.f32.sqrt(ss / 4.0)
+    assert std.f32.abs(rms - 1.0) < 0.001
+}
+
+test "softmax sums to one and is shift invariant" {
+    let x: Vec<f32> = [-2.0, 0.5, 3.0, 1.0]
+    let shifted: Vec<f32> = [998.0, 1000.5, 1003.0, 1001.0]
+    let p: Vec<f32> = softmax(x.view_of())
+    let p_shifted: Vec<f32> = softmax(shifted.view_of())
+
+    let sum: f32 = 0.0
+    for i in 0..4 {
+        assert std.f32.is_finite(p[i])
+        assert p[i] >= 0.0 && p[i] <= 1.0
+        assert std.f32.abs(p[i] - p_shifted[i]) < 0.00001
+        sum += p[i]
+    }
+    assert std.f32.abs(sum - 1.0) < 0.00001
+}
+
+test "silu and swiglu sanity" {
+    assert std.f32.abs(silu(0.0)) < 0.00001
+    assert std.f32.abs(silu(10.0) - 10.0) < 0.001
+    assert std.f32.abs(silu(-10.0)) < 0.001
+
+    let gate: Vec<f32> = [0.0, 2.0, -2.0]
+    let up: Vec<f32> = [5.0, 3.0, 4.0]
+    let out: Vec<f32> = swiglu(gate.view_of(), up.view_of())
+    assert std.f32.abs(out[0]) < 0.00001
+    assert std.f32.abs(out[1] - (silu(2.0) * 3.0)) < 0.00001
+    assert std.f32.abs(out[2] - (silu(-2.0) * 4.0)) < 0.00001
+}
+
+test "rope identity at pos 0 and preserves pair norms" {
+    let v: Vec<f32> = [1.0, 2.0, -3.0, 4.0, 0.5, -1.5]
+    let r0: Vec<f32> = rope(v.view_of(), 0, 10000.0)
+    for i in 0..v.len() {
+        assert std.f32.abs(r0[i] - v[i]) < 0.00001
+    }
+
+    let r7: Vec<f32> = rope(v.view_of(), 7, 10000.0)
+    for p in 0..3 {
+        let i0: u64 = p * 2
+        let i1: u64 = i0 + 1
+        let n_in: f32 = v[i0] * v[i0] + v[i1] * v[i1]
+        let n_out: f32 = r7[i0] * r7[i0] + r7[i1] * r7[i1]
+        assert std.f32.abs(n_in - n_out) < 0.0001
+    }
+}
+
+test "causal_attention enforces strict causality" {
+    let seq_len: u64 = 3
+    let head_dim: u64 = 4
+    let q: Vec<f32> = [
+        1.0, 0.0, 0.5, -0.5
+        0.2, 0.8, -0.1, 0.3
+        -0.4, 0.6, 0.7, 0.1
+    ]
+    let k1: Vec<f32> = [
+        0.5, -0.2, 0.3, 0.4
+        -0.1, 0.9, 0.2, -0.3
+        0.7, 0.1, -0.5, 0.8
+    ]
+    let v1: Vec<f32> = [
+        1.0, 2.0, 3.0, 4.0
+        5.0, 6.0, 7.0, 8.0
+        9.0, 10.0, 11.0, 12.0
+    ]
+    // Perturb only the last (future) token's K and V.
+    let k2: Vec<f32> = [
+        0.5, -0.2, 0.3, 0.4
+        -0.1, 0.9, 0.2, -0.3
+        -9.9, 8.8, -7.7, 6.6
+    ]
+    let v2: Vec<f32> = [
+        1.0, 2.0, 3.0, 4.0
+        5.0, 6.0, 7.0, 8.0
+        99.0, -88.0, 77.0, -66.0
+    ]
+
+    let out1: Vec<f32> = causal_attention(q.view_of(), k1.view_of(), v1.view_of(), seq_len, head_dim)
+    let out2: Vec<f32> = causal_attention(q.view_of(), k2.view_of(), v2.view_of(), seq_len, head_dim)
+
+    // Positions 0 and 1 must be unaffected by token 2.
+    for i in 0..(2 * head_dim) {
+        assert std.f32.abs(out1[i] - out2[i]) < 0.00001
+    }
+    // Position 0 can only attend to token 0, so out[0] == v[0].
+    for d in 0..head_dim {
+        assert std.f32.abs(out1[d] - v1[d]) < 0.00001
+    }
+}

@@ -1,0 +1,14 @@
+namespace blood_infer
+
+// Pure-Blood LLM inference core:
+// - quant.blood:       Q8_0 / Q4_0 block quantization, dot products, matvec
+// - ops.blood:         RMSNorm, Softmax, SiLU, SwiGLU, RoPE, causal attention
+// - transformer.blood: Decoder-only forward pass & greedy token generation
+
+pub fn version() -> str {
+    "0.1.0"
+}
+
+test "version is non-empty" {
+    assert version().len() > 0
+}

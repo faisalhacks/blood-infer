@@ -1,0 +1,91 @@
+namespace blood_infer_demo
+
+// Real-world Case Study Demo: Edge CPU LLM Token Generation
+// Uses the blood_infer library's SIMD Q8_0/Q4_0 quantization kernels and
+// multi-layer decoder-only Transformer directly on CPU.
+
+priv fn format_u64_vec(xs: [u64]) -> str {
+    let out: str = "["
+    for i in 0..xs.len() {
+        if (i > 0) {
+            out.push(", ")
+        }
+        std.text.push_u64(mut out, xs[i])
+    }
+    out.push("]")
+    out
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        std.sys.Stdio.write_out("=== blood-infer: Edge CPU LLM Token Generation Demo ===\n")?
+
+        // 1. Live Q8_0 vs Q4_0 accuracy & dot-product comparison on a 32-element vector.
+        let sample_w: Vec<f32> = Vec.with_capacity(32)
+        let sample_x: Vec<f32> = Vec.with_capacity(32)
+        for i in 0..32 {
+            let w_int: i64 = ((i * 7 + 3) % 29).to_i64() - 14
+            let x_int: i64 = ((i * 5 + 1) % 19).to_i64() - 9
+            sample_w.push(w_int.to_f32() * 0.08)
+            sample_x.push(x_int.to_f32() * 0.10)
+        }
+
+        let q8: blood_infer.Q8Vector = blood_infer.quantize_q8(sample_w.view_of())
+        let q4: blood_infer.Q4Vector = blood_infer.quantize_q4(sample_w.view_of())
+        let dq8: Vec<f32> = blood_infer.dequantize_q8(q8)
+        let dq4: Vec<f32> = blood_infer.dequantize_q4(q4)
+
+        let max_err_q8: f32 = 0.0
+        let max_err_q4: f32 = 0.0
+        for i in 0..32 {
+            let e8: f32 = std.f32.abs(sample_w[i] - dq8[i])
+            let e4: f32 = std.f32.abs(sample_w[i] - dq4[i])
+            if (e8 > max_err_q8) { max_err_q8 = e8 }
+            if (e4 > max_err_q4) { max_err_q4 = e4 }
+        }
+
+        let dot_ref: f32 = blood_infer.dot_f32(sample_w.view_of(), sample_x.view_of())
+        let dot_8: f32 = blood_infer.dot_q8_f32(q8, sample_x.view_of())
+        let dot_4: f32 = blood_infer.dot_q4_f32(q4, sample_x.view_of())
+        let dot_err_8: f32 = std.f32.abs(dot_ref - dot_8)
+        let dot_err_4: f32 = std.f32.abs(dot_ref - dot_4)
+
+        std.sys.Stdio.write_out("\n[1] Q8_0 vs Q4_0 Trade-off (32-element block, FP32 = 128 B/block)\n")?
+        std.sys.Stdio.write_out("  FP32 dot: $dot_ref\n")?
+        std.sys.Stdio.write_out("  Q8_0 (36 B/block, 3.6x smaller): max_elem_err=$max_err_q8 dot=$dot_8 abs_dot_err=$dot_err_8\n")?
+        std.sys.Stdio.write_out("  Q4_0 (20 B/block, 6.4x smaller): max_elem_err=$max_err_q4 dot=$dot_4 abs_dot_err=$dot_err_4\n")?
+
+        // 2. Seeded 2-layer decoder-only Transformer token generation (Q8_0 SIMD kernels).
+        let cfg: blood_infer.Config = blood_infer.Config {
+            vocab_size: 32
+            dim: 32
+            hidden_dim: 64
+            n_layers: 2
+            max_seq_len: 32
+            rms_eps: 0.00001
+            rope_base: 10000.0
+        }
+        let seed: u64 = 2026
+        let model: blood_infer.Model = blood_infer.seeded_model(cfg, seed)
+        let prompt: Vec<u64> = [1, 7, 13, 4]
+        let n_new: u64 = 12
+
+        let timer: std.time.Timer = std.time.Timer.start()
+        let full_seq: Vec<u64> = blood_infer.generate_greedy(model, prompt.view_of(), n_new)
+        let elapsed_ns: u64 = timer.elapsed_ns()
+        let elapsed_ms: f64 = elapsed_ns.to_f64() / 1000000.0
+        let tok_per_s: f64 = n_new.to_f64() / (elapsed_ns.to_f64() / 1000000000.0)
+
+        let prompt_str: str = format_u64_vec(prompt.view_of())
+        let gen_str: str = format_u64_vec(full_seq[prompt.len()..full_seq.len()])
+        let full_str: str = format_u64_vec(full_seq.view_of())
+
+        std.sys.Stdio.write_out("\n[2] Deterministic Greedy Decoding (2 layers, dim=32, hidden=64, vocab=32, Q8_0 SIMD)\n")?
+        std.sys.Stdio.write_out("  seed:      $seed\n")?
+        std.sys.Stdio.write_out("  prompt:    $prompt_str\n")?
+        std.sys.Stdio.write_out("  generated: $gen_str ($n_new tokens)\n")?
+        std.sys.Stdio.write_out("  full seq:  $full_str\n")?
+        std.sys.Stdio.write_out("  elapsed:   $elapsed_ms ms ($tok_per_s tok/s)\n")?
+        0
+    }
+}

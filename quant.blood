@@ -1,0 +1,560 @@
+namespace blood_infer
+
+// Pure-Blood GGML-style Q8_0 and Q4_0 block quantization kernels.
+//
+// Each block holds up to BLOCK_SIZE (32) elements sharing one f32 scale factor:
+// - Q8_0: 32 signed i8 quants. Value ~= scale * q_i.
+// - Q4_0: 16 packed u8 bytes (32 4-bit offset-binary nibbles in [0, 15]).
+//         Low nibble holds even index, high nibble holds odd index.
+//         Value ~= scale * (nibble - 8).
+
+pub const BLOCK_SIZE: u64 = 32
+
+pub struct Q8Block {
+    pub scale: f32
+    pub quants: Vec<i8>
+}
+
+pub struct Q4Block {
+    pub scale: f32
+    pub packed: Vec<u8>
+}
+
+pub struct Q8Vector {
+    pub len: u64
+    pub blocks: Vec<Q8Block>
+}
+
+pub struct Q4Vector {
+    pub len: u64
+    pub blocks: Vec<Q4Block>
+}
+
+pub struct Q8Matrix {
+    pub rows: u64
+    pub cols: u64
+    pub data: Vec<Q8Vector>
+}
+
+pub struct Q4Matrix {
+    pub rows: u64
+    pub cols: u64
+    pub data: Vec<Q4Vector>
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if (a < b) { a } else { b }
+}
+
+priv fn block_count(len: u64) -> u64 {
+    if (len == 0) {
+        0
+    } else {
+        (len + BLOCK_SIZE - 1) / BLOCK_SIZE
+    }
+}
+
+priv fn abs_max(xs: [f32]) -> f32 {
+    let m: f32 = 0.0
+    for i in 0..xs.len() {
+        let a: f32 = std.f32.abs(xs[i])
+        if (a > m) {
+            m = a
+        }
+    }
+    m
+}
+
+// Quantize up to 32 f32 values into one Q8_0 block.
+pub fn quantize_q8_block(xs: [f32]) -> Q8Block {
+    assert xs.len() <= BLOCK_SIZE
+    let amax: f32 = abs_max(xs)
+    let scale: f32 = amax / 127.0
+    let inv_scale: f32 = if (scale > 0.0) { 1.0 / scale } else { 0.0 }
+    let quants: Vec<i8> = Vec.with_capacity(BLOCK_SIZE)
+    for i in 0..BLOCK_SIZE {
+        if (i < xs.len()) {
+            let scaled: f32 = std.f32.round(xs[i] * inv_scale)
+            let clamped: f32 = std.f32.clamp(scaled, -127.0, 127.0)
+            quants.push(clamped.to_i8())
+        } else {
+            quants.push(0)
+        }
+    }
+    Q8Block { scale: scale, quants: move quants }
+}
+
+// Dequantize the first `count` values from a Q8_0 block.
+pub fn dequantize_q8_block(b: Q8Block, count: u64) -> Vec<f32> {
+    let n: u64 = min_u64(count, BLOCK_SIZE)
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(b.scale * b.quants[i].to_f32())
+    }
+    out
+}
+
+pub fn quantize_q8(xs: [f32]) -> Q8Vector {
+    let n: u64 = xs.len()
+    let nb: u64 = block_count(n)
+    let blocks: Vec<Q8Block> = Vec.with_capacity(nb)
+    for bi in 0..nb {
+        let start: u64 = bi * BLOCK_SIZE
+        let end: u64 = min_u64(start + BLOCK_SIZE, n)
+        blocks.push(quantize_q8_block(xs[start..end]))
+    }
+    Q8Vector { len: n, blocks: move blocks }
+}
+
+pub fn dequantize_q8(v: Q8Vector) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(v.len)
+    for bi in 0..v.blocks.len() {
+        let start: u64 = bi * BLOCK_SIZE
+        let count: u64 = min_u64(BLOCK_SIZE, v.len - start)
+        let block: Q8Block = v.blocks[bi]
+        for i in 0..count {
+            out.push(block.scale * block.quants[i].to_f32())
+        }
+    }
+    out
+}
+
+// Quantize up to 32 f32 values into one Q4_0 block (16 packed bytes).
+pub fn quantize_q4_block(xs: [f32]) -> Q4Block {
+    assert xs.len() <= BLOCK_SIZE
+    let amax: f32 = abs_max(xs)
+    let scale: f32 = amax / 7.0
+    let inv_scale: f32 = if (scale > 0.0) { 1.0 / scale } else { 0.0 }
+    let packed: Vec<u8> = Vec.with_capacity(BLOCK_SIZE / 2)
+    for p in 0..(BLOCK_SIZE / 2) {
+        let i0: u64 = p * 2
+        let i1: u64 = i0 + 1
+        let q0: u8 = if (i0 < xs.len()) {
+            let v: f32 = std.f32.clamp(std.f32.round(xs[i0] * inv_scale), -8.0, 7.0) + 8.0
+            v.to_u8()
+        } else {
+            8
+        }
+        let q1: u8 = if (i1 < xs.len()) {
+            let v: f32 = std.f32.clamp(std.f32.round(xs[i1] * inv_scale), -8.0, 7.0) + 8.0
+            v.to_u8()
+        } else {
+            8
+        }
+        packed.push((q0 & 0x0F) | ((q1 & 0x0F) << 4))
+    }
+    Q4Block { scale: scale, packed: move packed }
+}
+
+// Dequantize the first `count` values from a Q4_0 block.
+pub fn dequantize_q4_block(b: Q4Block, count: u64) -> Vec<f32> {
+    let n: u64 = min_u64(count, BLOCK_SIZE)
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let byte: u8 = b.packed[i / 2]
+        let nib: u8 = if (i % 2 == 0) { byte & 0x0F } else { (byte >> 4) & 0x0F }
+        let signed: i64 = nib.to_i64() - 8
+        out.push(b.scale * signed.to_f32())
+    }
+    out
+}
+
+pub fn quantize_q4(xs: [f32]) -> Q4Vector {
+    let n: u64 = xs.len()
+    let nb: u64 = block_count(n)
+    let blocks: Vec<Q4Block> = Vec.with_capacity(nb)
+    for bi in 0..nb {
+        let start: u64 = bi * BLOCK_SIZE
+        let end: u64 = min_u64(start + BLOCK_SIZE, n)
+        blocks.push(quantize_q4_block(xs[start..end]))
+    }
+    Q4Vector { len: n, blocks: move blocks }
+}
+
+pub fn dequantize_q4(v: Q4Vector) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(v.len)
+    for bi in 0..v.blocks.len() {
+        let start: u64 = bi * BLOCK_SIZE
+        let count: u64 = min_u64(BLOCK_SIZE, v.len - start)
+        let block: Q4Block = v.blocks[bi]
+        for i in 0..count {
+            let byte: u8 = block.packed[i / 2]
+            let nib: u8 = if (i % 2 == 0) { byte & 0x0F } else { (byte >> 4) & 0x0F }
+            let signed: i64 = nib.to_i64() - 8
+            out.push(block.scale * signed.to_f32())
+        }
+    }
+    out
+}
+
+// Reference fp32 dot product.
+pub fn dot_f32(a: [f32], b: [f32]) -> f32 {
+    assert a.len() == b.len()
+    let sum: f32 = 0.0
+    for i in 0..a.len() {
+        sum += a[i] * b[i]
+    }
+    sum
+}
+
+priv fn q8_to_f32x8(q: [i8], at: u64) -> simd<f32, 8> {
+    let arr: [i32; 8] = [
+        q[at].to_i32()
+        q[at + 1].to_i32()
+        q[at + 2].to_i32()
+        q[at + 3].to_i32()
+        q[at + 4].to_i32()
+        q[at + 5].to_i32()
+        q[at + 6].to_i32()
+        q[at + 7].to_i32()
+    ]
+    std.simd.i32x8.to_f32(std.simd.i32x8.from_array(arr))
+}
+
+priv fn q4_to_f32x8(packed: [u8], p: u64) -> simd<f32, 8> {
+    let b0: u8 = packed[p]
+    let b1: u8 = packed[p + 1]
+    let b2: u8 = packed[p + 2]
+    let b3: u8 = packed[p + 3]
+    let arr: [i32; 8] = [
+        (b0 & 0x0F).to_i32() - 8
+        (b0 >> 4).to_i32() - 8
+        (b1 & 0x0F).to_i32() - 8
+        (b1 >> 4).to_i32() - 8
+        (b2 & 0x0F).to_i32() - 8
+        (b2 >> 4).to_i32() - 8
+        (b3 & 0x0F).to_i32() - 8
+        (b3 >> 4).to_i32() - 8
+    ]
+    std.simd.i32x8.to_f32(std.simd.i32x8.from_array(arr))
+}
+
+// Integer-accumulated block dot product between two Q8_0 vectors using i8x32.sdot.
+pub fn dot_q8_q8(a: Q8Vector, b: Q8Vector) -> f32 {
+    assert a.len == b.len
+    let sum: f32 = 0.0
+    let zero_acc: simd<i32, 8> = std.simd.i32x8.splat(0)
+    for bi in 0..a.blocks.len() {
+        let ba: Q8Block = a.blocks[bi]
+        let bb: Q8Block = b.blocks[bi]
+        let va: simd<i8, 32> = std.simd.i8x32.load_slice(ba.quants.view_of(), 0)
+        let vb: simd<i8, 32> = std.simd.i8x32.load_slice(bb.quants.view_of(), 0)
+        let acc: i32 = std.simd.i32x8.reduce_add(std.simd.i8x32.sdot(zero_acc, va, vb))
+        sum += (ba.scale * bb.scale) * acc.to_f32()
+    }
+    sum
+}
+
+// Mixed Q8_0 weights dot fp32 activations (SIMD f32x8 with hoisted reduction).
+pub fn dot_q8_f32(a: Q8Vector, x: [f32]) -> f32 {
+    assert a.len == x.len()
+    let sum_v: simd<f32, 8> = std.simd.f32x8.splat(0.0)
+    let nb: u64 = a.blocks.len()
+    let full_blocks: u64 = a.len / BLOCK_SIZE
+    for bi in 0..full_blocks {
+        let start: u64 = bi * BLOCK_SIZE
+        let block: Q8Block = a.blocks[bi]
+        let q: [i8] = block.quants.view_of()
+        let acc0: simd<f32, 8> = std.simd.f32x8.mul(
+            q8_to_f32x8(q, 0)
+            std.simd.f32x8.load_slice(x, start)
+        )
+        let acc1: simd<f32, 8> = std.simd.f32x8.mul(
+            q8_to_f32x8(q, 8)
+            std.simd.f32x8.load_slice(x, start + 8)
+        )
+        acc0 = std.simd.f32x8.fma(
+            q8_to_f32x8(q, 16)
+            std.simd.f32x8.load_slice(x, start + 16)
+            acc0
+        )
+        acc1 = std.simd.f32x8.fma(
+            q8_to_f32x8(q, 24)
+            std.simd.f32x8.load_slice(x, start + 24)
+            acc1
+        )
+        let acc: simd<f32, 8> = std.simd.f32x8.add(acc0, acc1)
+        sum_v = std.simd.f32x8.fma(std.simd.f32x8.splat(block.scale), acc, sum_v)
+    }
+    let sum: f32 = std.simd.f32x8.reduce_add(sum_v)
+    if (full_blocks < nb) {
+        let start: u64 = full_blocks * BLOCK_SIZE
+        let count: u64 = a.len - start
+        let block: Q8Block = a.blocks[full_blocks]
+        let acc: f32 = 0.0
+        for i in 0..count {
+            acc += block.quants[i].to_f32() * x[start + i]
+        }
+        sum += block.scale * acc
+    }
+    sum
+}
+
+// Mixed Q4_0 weights dot fp32 activations (branchless nibble unpack + SIMD f32x8).
+pub fn dot_q4_f32(a: Q4Vector, x: [f32]) -> f32 {
+    assert a.len == x.len()
+    let sum_v: simd<f32, 8> = std.simd.f32x8.splat(0.0)
+    let nb: u64 = a.blocks.len()
+    let full_blocks: u64 = a.len / BLOCK_SIZE
+    for bi in 0..full_blocks {
+        let start: u64 = bi * BLOCK_SIZE
+        let block: Q4Block = a.blocks[bi]
+        let p: [u8] = block.packed.view_of()
+        let acc0: simd<f32, 8> = std.simd.f32x8.mul(
+            q4_to_f32x8(p, 0)
+            std.simd.f32x8.load_slice(x, start)
+        )
+        let acc1: simd<f32, 8> = std.simd.f32x8.mul(
+            q4_to_f32x8(p, 4)
+            std.simd.f32x8.load_slice(x, start + 8)
+        )
+        acc0 = std.simd.f32x8.fma(
+            q4_to_f32x8(p, 8)
+            std.simd.f32x8.load_slice(x, start + 16)
+            acc0
+        )
+        acc1 = std.simd.f32x8.fma(
+            q4_to_f32x8(p, 12)
+            std.simd.f32x8.load_slice(x, start + 24)
+            acc1
+        )
+        let acc: simd<f32, 8> = std.simd.f32x8.add(acc0, acc1)
+        sum_v = std.simd.f32x8.fma(std.simd.f32x8.splat(block.scale), acc, sum_v)
+    }
+    let sum: f32 = std.simd.f32x8.reduce_add(sum_v)
+    if (full_blocks < nb) {
+        let start: u64 = full_blocks * BLOCK_SIZE
+        let count: u64 = a.len - start
+        let block: Q4Block = a.blocks[full_blocks]
+        let acc: f32 = 0.0
+        for i in 0..count {
+            let byte: u8 = block.packed[i / 2]
+            let nib: u8 = if (i % 2 == 0) { byte & 0x0F } else { (byte >> 4) & 0x0F }
+            let signed: i64 = nib.to_i64() - 8
+            acc += signed.to_f32() * x[start + i]
+        }
+        sum += block.scale * acc
+    }
+    sum
+}
+
+// Integer-accumulated block dot product between Q4_0 weights and Q8_0 activations.
+pub fn dot_q4_q8(a: Q4Vector, b: Q8Vector) -> f32 {
+    assert a.len == b.len
+    let sum: f32 = 0.0
+    for bi in 0..a.blocks.len() {
+        let ba: Q4Block = a.blocks[bi]
+        let bb: Q8Block = b.blocks[bi]
+        let acc: i64 = 0
+        for i in 0..BLOCK_SIZE {
+            let byte: u8 = ba.packed[i / 2]
+            let nib: u8 = if (i % 2 == 0) { byte & 0x0F } else { (byte >> 4) & 0x0F }
+            let qa: i64 = nib.to_i64() - 8
+            acc += qa * bb.quants[i].to_i64()
+        }
+        sum += (ba.scale * bb.scale) * acc.to_f32()
+    }
+    sum
+}
+
+pub fn q8_matrix_from_f32(rows: u64, cols: u64, weights: [f32]) -> Q8Matrix {
+    assert weights.len() == rows * cols
+    let data: Vec<Q8Vector> = Vec.with_capacity(rows)
+    for r in 0..rows {
+        let start: u64 = r * cols
+        data.push(quantize_q8(weights[start..(start + cols)]))
+    }
+    Q8Matrix { rows: rows, cols: cols, data: move data }
+}
+
+pub fn q4_matrix_from_f32(rows: u64, cols: u64, weights: [f32]) -> Q4Matrix {
+    assert weights.len() == rows * cols
+    let data: Vec<Q4Vector> = Vec.with_capacity(rows)
+    for r in 0..rows {
+        let start: u64 = r * cols
+        data.push(quantize_q4(weights[start..(start + cols)]))
+    }
+    Q4Matrix { rows: rows, cols: cols, data: move data }
+}
+
+pub fn matvec_q8(m: Q8Matrix, x: [f32]) -> Vec<f32> {
+    assert m.cols == x.len()
+    let out: Vec<f32> = Vec.with_capacity(m.rows)
+    for r in 0..m.rows {
+        out.push(dot_q8_f32(m.data[r], x))
+    }
+    out
+}
+
+pub fn matvec_q4(m: Q4Matrix, x: [f32]) -> Vec<f32> {
+    assert m.cols == x.len()
+    let out: Vec<f32> = Vec.with_capacity(m.rows)
+    for r in 0..m.rows {
+        out.push(dot_q4_f32(m.data[r], x))
+    }
+    out
+}
+
+// ---------- Tests & property checks ----------
+
+priv fn draw_f32_vec(mut t: std.Tape, len: u64, span: i64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(len)
+    for _ in 0..len {
+        let raw: i64 = t.int_span(-span, span)
+        out.push(raw.to_f32() / 100.0)
+    }
+    out
+}
+
+test "q8 round-trip accuracy on non-aligned length" {
+    let xs: Vec<f32> = Vec.with_capacity(40)
+    for i in 0..40 {
+        let signed: i64 = i.to_i64() - 20
+        xs.push(signed.to_f32() * 0.13)
+    }
+    let q: Q8Vector = quantize_q8(xs.view_of())
+    assert q.blocks.len() == 2
+    let dq: Vec<f32> = dequantize_q8(q)
+    assert dq.len() == 40
+    for i in 0..40 {
+        let err: f32 = std.f32.abs(xs[i] - dq[i])
+        assert err <= 0.03
+    }
+}
+
+test "q4 round-trip and nibble packing" {
+    let xs: Vec<f32> = Vec.with_capacity(32)
+    for i in 0..32 {
+        let signed: i64 = (i.to_i64() % 15) - 7
+        xs.push(signed.to_f32() * 0.25)
+    }
+    let q: Q4Vector = quantize_q4(xs.view_of())
+    assert q.blocks.len() == 1
+    assert q.blocks[0].packed.len() == 16
+    let dq: Vec<f32> = dequantize_q4(q)
+    assert dq.len() == 32
+    // Values are exact multiples of amax/7 = 0.25, so round-trip error is tiny.
+    for i in 0..32 {
+        assert std.f32.abs(xs[i] - dq[i]) < 0.0001
+    }
+}
+
+test "q8 and q4 zero vectors stay zero" {
+    let zeros: Vec<f32> = Vec.filled(32, 0.0)
+    let q8: Q8Vector = quantize_q8(zeros.view_of())
+    let q4: Q4Vector = quantize_q4(zeros.view_of())
+    assert q8.blocks[0].scale == 0.0
+    assert q4.blocks[0].scale == 0.0
+    assert dot_q8_f32(q8, zeros.view_of()) == 0.0
+    assert dot_q4_f32(q4, zeros.view_of()) == 0.0
+    assert dot_q4_q8(q4, q8) == 0.0
+}
+
+test "q8 and q4 matvec accuracy" {
+    let rows: u64 = 4
+    let cols: u64 = 32
+    let w: Vec<f32> = Vec.with_capacity(rows * cols)
+    for r in 0..rows {
+        for c in 0..cols {
+            let v: i64 = ((r * 7 + c * 3) % 19).to_i64() - 9
+            w.push(v.to_f32() * 0.1)
+        }
+    }
+    let x: Vec<f32> = Vec.with_capacity(cols)
+    for c in 0..cols {
+        let v: i64 = ((c * 5) % 11).to_i64() - 5
+        x.push(v.to_f32() * 0.2)
+    }
+
+    let m8: Q8Matrix = q8_matrix_from_f32(rows, cols, w.view_of())
+    let m4: Q4Matrix = q4_matrix_from_f32(rows, cols, w.view_of())
+    let y8: Vec<f32> = matvec_q8(m8, x.view_of())
+    let y4: Vec<f32> = matvec_q4(m4, x.view_of())
+    assert y8.len() == rows
+    assert y4.len() == rows
+
+    for r in 0..rows {
+        let start: u64 = r * cols
+        let ref_y: f32 = dot_f32(w[start..(start + cols)], x.view_of())
+        assert std.f32.abs(y8[r] - ref_y) < 0.05
+        assert std.f32.abs(y4[r] - ref_y) < 0.85
+    }
+}
+
+test "property: q8 round-trip error bounded by half step" {
+    let opts: verify.TrialOptions = verify.TrialOptions {
+        seed: 42
+        trials: 80
+        shrink_replays: 0
+        replay: ""
+        regress: []
+        name: "q8_roundtrip_bound"
+    }
+    verify.property(opts) { t =>
+        let len: u64 = t.uint_span(1, 70)
+        let xs: Vec<f32> = draw_f32_vec(mut t, len, 500)
+        let q: Q8Vector = quantize_q8(xs.view_of())
+        let dq: Vec<f32> = dequantize_q8(q)
+        let ok: bool = dq.len() == len
+        for i in 0..len {
+            let bi: u64 = i / BLOCK_SIZE
+            let tol: f32 = (q.blocks[bi].scale * 0.5) + 0.0001
+            let err: f32 = std.f32.abs(xs[i] - dq[i])
+            if (!std.f32.is_finite(dq[i]) || err > tol) {
+                ok = false
+            }
+        }
+        ok
+    }
+}
+
+test "property: q4 round-trip error bounded by half step" {
+    let opts: verify.TrialOptions = verify.TrialOptions {
+        seed: 77
+        trials: 80
+        shrink_replays: 0
+        replay: ""
+        regress: []
+        name: "q4_roundtrip_bound"
+    }
+    verify.property(opts) { t =>
+        let len: u64 = t.uint_span(1, 70)
+        let xs: Vec<f32> = draw_f32_vec(mut t, len, 500)
+        let q: Q4Vector = quantize_q4(xs.view_of())
+        let dq: Vec<f32> = dequantize_q4(q)
+        let ok: bool = dq.len() == len
+        for i in 0..len {
+            let bi: u64 = i / BLOCK_SIZE
+            let tol: f32 = (q.blocks[bi].scale * 0.5) + 0.0001
+            let err: f32 = std.f32.abs(xs[i] - dq[i])
+            if (!std.f32.is_finite(dq[i]) || err > tol) {
+                ok = false
+            }
+        }
+        ok
+    }
+}
+
+test "property: q8 dot product tracks fp32 dot product" {
+    let opts: verify.TrialOptions = verify.TrialOptions {
+        seed: 99
+        trials: 60
+        shrink_replays: 0
+        replay: ""
+        regress: []
+        name: "q8_dot_tracks_fp32"
+    }
+    verify.property(opts) { t =>
+        let a: Vec<f32> = draw_f32_vec(mut t, 32, 200)
+        let b: Vec<f32> = draw_f32_vec(mut t, 32, 200)
+        let qa: Q8Vector = quantize_q8(a.view_of())
+        let qb: Q8Vector = quantize_q8(b.view_of())
+        let ref_dot: f32 = dot_f32(a.view_of(), b.view_of())
+        let got_qq: f32 = dot_q8_q8(qa, qb)
+        let got_qf: f32 = dot_q8_f32(qa, b.view_of())
+        // Worst-case bound using L1 norm * max step (~ 2.0/127 per dim)
+        let err_qq: f32 = std.f32.abs(got_qq - ref_dot)
+        let err_qf: f32 = std.f32.abs(got_qf - ref_dot)
+        std.f32.is_finite(got_qq) && std.f32.is_finite(got_qf) && err_qq <= 2.5 && err_qf <= 1.5
+    }
+}

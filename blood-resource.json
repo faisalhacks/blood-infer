@@ -1,0 +1,8 @@
+{
+  "$schema": "https://raw.githubusercontent.com/hashgraph-online/awesome-blood/main/schema/blood-resource-v1.1.0.schema.json",
+  "specVersion": "1.1.0",
+  "name": "blood-infer",
+  "kind": "package",
+  "summary": "Pure-Blood CPU LLM inference core with Q8_0/Q4_0 std.simd kernels, RMSNorm, RoPE, SwiGLU, attention, and greedy decoding.",
+  "url": "https://github.com/faisalhacks/blood-infer"
+}
